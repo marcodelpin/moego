@@ -100,6 +100,20 @@ func (e *engines) touchSlow(c *core) {
 	}
 }
 
+// arm arms a watch for the engines unless one is armed.
+func (e *engines) arm(c *core) {
+	for {
+		s := e.state.Load()
+		if s&engWatched != 0 {
+			return
+		}
+		if e.state.CompareAndSwap(s, s|engWatched) {
+			watch(c, e)
+			return
+		}
+	}
+}
+
 // gcWatch releases the engines of a pattern once they go unused for a whole
 // collection cycle. It is unreachable as soon as it is armed, so its
 // finalizer runs after the next collection; while the engines are in use it
@@ -107,8 +121,10 @@ func (e *engines) touchSlow(c *core) {
 //
 // A watch keeps its pattern reachable, so when SetKeepIdleState keeps idle
 // state the watch stops instead of re-arming: the engines stay with the
-// pattern and go with it when it becomes unreachable. The next search arms
-// a new watch if keeping has been turned off since.
+// pattern and go with it when it becomes unreachable. Turning keeping off
+// arms a new watch for each such pattern still reachable (from Go 1.24 on,
+// which has weak pointers to find them), and so does its next search that
+// uses the engines.
 type gcWatch struct {
 	c *core
 	e *engines
@@ -134,6 +150,9 @@ func (w *gcWatch) collected() {
 			if !w.e.state.CompareAndSwap(s, 0) {
 				continue
 			}
+			if !keepStopped(w.c) {
+				w.e.arm(w.c) // keeping was turned off meanwhile
+			}
 		default:
 			w.c.eng.CompareAndSwap(w.e, nil)
 		}
@@ -155,11 +174,13 @@ var keepIdle atomic.Bool
 // program and up to four DFA caches, each bounded to about 1 MiB.
 //
 // The setting applies to all patterns, including those compiled before the
-// call. After keeping is turned off, the state of a pattern is released
-// once a whole collection cycle passes after its next search with no search
-// in between; a pattern that never searches again keeps its state.
+// call. After keeping is turned off, the state of a pattern is released as
+// by default, once a whole collection cycle passes with no search using it.
+// With Go 1.23, a pattern whose state went idle while kept is only watched
+// again from its next search that uses the state, so until then it keeps
+// its state.
 func SetKeepIdleState(keep bool) bool {
-	return keepIdle.Swap(keep)
+	return setKeepIdle(keep)
 }
 
 // Compile parses a regular expression and returns, if successful, a Regexp

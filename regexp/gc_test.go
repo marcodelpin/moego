@@ -2,11 +2,92 @@ package regexp
 
 import (
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// quiesce turns the compile cache and automatic collections off for a test
+// that drives the watch of a fresh pattern by hand, and restores both. With
+// no collection the armed watches never fire on their own, and with no
+// cache every pattern the test compiles has a core of its own.
+func quiesce(t *testing.T) {
+	prevCache := SetCacheSize(0)
+	prevGC := debug.SetGCPercent(-1)
+	t.Cleanup(func() {
+		debug.SetGCPercent(prevGC)
+		SetCacheSize(prevCache)
+	})
+}
+
+// fire runs what the finalizer of the armed watch of the engines e of re
+// runs after a collection.
+func fire(re *Regexp, e *engines) { (&gcWatch{re.c, e}).collected() }
+
+// wantState fails the test unless the engines of re are e in state want.
+func wantState(t *testing.T, re *Regexp, e *engines, want uint32, when string) {
+	t.Helper()
+	if got := re.c.eng.Load(); got != e {
+		t.Fatalf("%s: engines %p, want %p", when, got, e)
+	}
+	if got := e.state.Load(); got != want {
+		t.Fatalf("%s: state %b, want %b", when, got, want)
+	}
+}
+
+// TestKeepIdleStateTurnedOffAfterKeptSearch checks that engines whose watch
+// stopped while idle state was kept, and that searched again before keeping
+// was turned off, are released once keeping is off and they go idle: both
+// when the next search uses them and when every later search is rejected
+// before it reaches them.
+func TestKeepIdleStateTurnedOffAfterKeptSearch(t *testing.T) {
+	quiesce(t)
+	defer SetKeepIdleState(SetKeepIdleState(false))
+	const s = "see abc#42 off here"
+	for _, tc := range []struct {
+		name  string
+		after func(*Regexp) bool
+	}{
+		{"engine search", func(re *Regexp) bool { return re.MatchString(s) }},
+		{"rejected search", func(re *Regexp) bool { return !re.MatchString("") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "rejected search" && !trackStopped {
+				t.Skip("before Go 1.24 only a search that uses the engines watches them again")
+			}
+			SetKeepIdleState(true)
+			re := MustCompile(`[a-z]+#[0-9]+ off`)
+			if !re.MatchString(s) {
+				t.Fatal("MatchString = false, want true")
+			}
+			e := re.c.eng.Load()
+			wantState(t, re, e, engUsed|engWatched, "built")
+			fire(re, e)
+			wantState(t, re, e, engWatched, "used, then collected")
+			fire(re, e)
+			wantState(t, re, e, 0, "idle while kept")
+			if !re.MatchString(s) {
+				t.Fatal("MatchString = false, want true")
+			}
+			wantState(t, re, e, engUsed, "searched while kept")
+			SetKeepIdleState(false)
+			if !tc.after(re) {
+				t.Fatal("search after keeping was turned off: wrong result")
+			}
+			if e.state.Load()&engWatched == 0 {
+				t.Fatalf("no watch armed after keeping was turned off: state %b", e.state.Load())
+			}
+			fire(re, e)
+			wantState(t, re, e, engWatched, "used, then collected with keeping off")
+			fire(re, e)
+			if re.c.eng.Load() != nil {
+				t.Fatal("engines still held after keeping was turned off")
+			}
+		})
+	}
+}
 
 // collectUntil runs collections until cond holds or a deadline passes.
 func collectUntil(cond func() bool) bool {
