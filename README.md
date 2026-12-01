@@ -410,7 +410,13 @@ and released when unused, so the first searches after compiling a pattern
 or after an idle period take longer. `SetKeepIdleState(true)` keeps the
 state of idle patterns for a long-lived process that searches the same
 patterns again after idle periods; their state then stays in memory as long
-as the patterns do, up to a few MiB per pattern.
+as the patterns do. A pattern's state is its compiled program, which grows
+with the pattern, and up to four lazy DFAs (forward, reverse, reverse from
+an inner literal, and leftmost-longest), whose caches are each bounded to
+about 1 MiB of estimated use. Measured on linux/amd64 with Go 1.27 after
+the state was built and two collections ran, it held 6 to 8 KiB per pattern
+for a set of 40 short guard patterns and for a set of 1609 collected
+patterns, and 0.7 to 2.9 MiB for one alternation of 2000 words.
 
 ## png
 

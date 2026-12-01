@@ -184,7 +184,9 @@ var keepIdle atomic.Bool
 // price is memory: the state of every pattern that has searched stays until
 // the pattern itself is unreachable, which for a pattern the compile cache
 // holds is when the cache drops it. A pattern's state is its compiled
-// program and up to four DFA caches, each bounded to about 1 MiB.
+// program, which grows with the pattern, and up to four lazy DFAs whose
+// caches are each bounded to about 1 MiB of estimated use: a few KiB for a
+// short pattern, a few MiB for a long alternation.
 //
 // The setting applies to all patterns, including those compiled before the
 // call. After keeping is turned off, the state of a pattern is released as
