@@ -14,6 +14,11 @@ import (
 // with its engines when it becomes unreachable.
 const trackStopped = true
 
+// keptState is the state of engines whose watch stopped because idle state
+// is kept. It passes touchDone, so their searches take the fast path:
+// turning keeping off arms the watch through stopped, not through a search.
+const keptState = engUsed | engWatched | engKept
+
 var stopped struct {
 	mu    sync.Mutex
 	cores []weak.Pointer[core]

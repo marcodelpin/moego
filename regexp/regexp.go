@@ -63,7 +63,7 @@ type engines struct {
 	caps    atomic.Pointer[capInfo]
 	pike    sync.Pool
 	capPool sync.Pool     // *capScratch
-	state   atomic.Uint32 // engUsed | engWatched
+	state   atomic.Uint32 // engUsed | engWatched | engKept
 	oneOnce sync.Once
 	one     *onePassProg // capture search for anchored patterns, built by oneOnce
 }
@@ -71,10 +71,21 @@ type engines struct {
 const (
 	engUsed    = 1 << iota // a search ran since the last collection
 	engWatched             // a gcWatch is armed for these engines
+	engKept                // the watch stopped because idle state is kept
 )
 
+// A search needs to do nothing more when its engines are in use and watched,
+// or when their watch stopped because idle state is kept (keptState): no
+// collection can release them then. From Go 1.24 on, keptState carries
+// engUsed and engWatched as well, so that both take the one test of touch.
+// engKept tells arm that no watch is armed despite engWatched. Before
+// Go 1.24, keptState is 0: there is no record of the patterns whose watch
+// stopped, so the next search must find it stopped and arm it if keeping
+// was turned off meanwhile, and searches of kept patterns take touchSlow.
+func touchDone(s uint32) bool { return s&(engUsed|engWatched) == engUsed|engWatched }
+
 func (e *engines) touch(c *core) {
-	if e.state.Load() != engUsed|engWatched {
+	if !touchDone(e.state.Load()) {
 		e.touchSlow(c)
 	}
 }
@@ -104,10 +115,10 @@ func (e *engines) touchSlow(c *core) {
 func (e *engines) arm(c *core) {
 	for {
 		s := e.state.Load()
-		if s&engWatched != 0 {
+		if s&(engWatched|engKept) == engWatched {
 			return
 		}
-		if e.state.CompareAndSwap(s, s|engWatched) {
+		if e.state.CompareAndSwap(s, s&^engKept|engWatched) {
 			watch(c, e)
 			return
 		}
@@ -147,7 +158,7 @@ func (w *gcWatch) collected() {
 			}
 			watch(w.c, w.e)
 		case keepIdle.Load():
-			if !w.e.state.CompareAndSwap(s, 0) {
+			if !w.e.state.CompareAndSwap(s, keptState) {
 				continue
 			}
 			if !keepStopped(w.c) {
@@ -167,7 +178,9 @@ var keepIdle atomic.Bool
 // returns the previous setting. By default it is released, so the first
 // search after an idle period builds it again. Keeping it suits a
 // long-lived process that holds many patterns and searches them again after
-// idle periods: those searches then cost what back-to-back searches do. The
+// idle periods: those searches then reuse the compiled program and automata
+// instead of building them again, though collections still drop pooled
+// search scratch as they drop the contents of a sync.Pool. The
 // price is memory: the state of every pattern that has searched stays until
 // the pattern itself is unreachable, which for a pattern the compile cache
 // holds is when the cache drops it. A pattern's state is its compiled

@@ -68,11 +68,11 @@ func TestKeepIdleStateTurnedOffAfterKeptSearch(t *testing.T) {
 			fire(re, e)
 			wantState(t, re, e, engWatched, "used, then collected")
 			fire(re, e)
-			wantState(t, re, e, 0, "idle while kept")
+			wantState(t, re, e, keptState, "idle while kept")
 			if !re.MatchString(s) {
 				t.Fatal("MatchString = false, want true")
 			}
-			wantState(t, re, e, engUsed, "searched while kept")
+			wantState(t, re, e, keptState|engUsed, "searched while kept")
 			SetKeepIdleState(false)
 			if !tc.after(re) {
 				t.Fatal("search after keeping was turned off: wrong result")
@@ -240,11 +240,56 @@ func TestKeepIdleStateKeepsEngines(t *testing.T) {
 	// The watch stops once a collection finds the engines idle, and with
 	// no watch armed no later collection can release them.
 	fire(re, e)
-	wantState(t, re, e, 0, "idle while kept")
+	wantState(t, re, e, keptState, "idle while kept")
 	if got := re.FindStringIndex(s); !equalInts(got, want) {
 		t.Fatalf("after idle collections: FindStringIndex = %v, want %v", got, want)
 	}
-	wantState(t, re, e, engUsed, "searched while kept")
+	wantState(t, re, e, keptState|engUsed, "searched while kept")
+}
+
+// TestKeepIdleStateFastPath pins how searches of kept engines reach touch.
+// From Go 1.24 on, the state engines take when their watch stops because
+// idle state is kept passes the one test of touch, so later searches take
+// the fast path and leave the state as it is, and turning keeping off still
+// arms a watch. Before Go 1.24 that state fails the test, so the next
+// search reaches touchSlow, the only place that can arm the watch again.
+func TestKeepIdleStateFastPath(t *testing.T) {
+	quiesce(t)
+	defer SetKeepIdleState(SetKeepIdleState(true))
+	if !touchDone(engUsed | engWatched) {
+		t.Fatal("used and watched engines fail touchDone")
+	}
+	for _, s := range []uint32{0, engUsed, engWatched, engKept} {
+		if touchDone(s) {
+			t.Fatalf("state %b passes touchDone, want touchSlow", s)
+		}
+	}
+	re := MustCompile(`[a-z]+#[0-9]+ fast`)
+	s := "see abc#42 fast here"
+	re.MatchString(s)
+	e := re.c.eng.Load()
+	fire(re, e)
+	fire(re, e)
+	wantState(t, re, e, keptState, "idle while kept")
+	if got := touchDone(e.state.Load()); got != trackStopped {
+		t.Fatalf("kept engines pass touchDone = %v, want %v", got, trackStopped)
+	}
+	for i := 0; i < 3; i++ {
+		if !re.MatchString(s) {
+			t.Fatal("MatchString = false, want true")
+		}
+	}
+	wantState(t, re, e, keptState|engUsed, "searched while kept")
+	SetKeepIdleState(false)
+	if !re.MatchString(s) {
+		t.Fatal("MatchString = false, want true")
+	}
+	wantState(t, re, e, engUsed|engWatched, "searched after keeping was turned off")
+	fire(re, e)
+	fire(re, e)
+	if re.c.eng.Load() != nil {
+		t.Fatal("engines still held after keeping was turned off")
+	}
 }
 
 // TestKeepIdleStateTurnedOff checks that engines kept while idle are
@@ -258,7 +303,7 @@ func TestKeepIdleStateTurnedOff(t *testing.T) {
 	e := re.c.eng.Load()
 	fire(re, e)
 	fire(re, e)
-	wantState(t, re, e, 0, "idle while kept")
+	wantState(t, re, e, keptState, "idle while kept")
 	SetKeepIdleState(false)
 	if !re.MatchString(s) {
 		t.Fatal("MatchString = false, want true")
