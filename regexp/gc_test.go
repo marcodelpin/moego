@@ -3,6 +3,7 @@ package regexp
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -57,7 +58,16 @@ func TestEnginesKeptWhileUsed(t *testing.T) {
 
 // TestEnginesConcurrentGC searches from several goroutines while
 // collections release and rebuild the engines.
-func TestEnginesConcurrentGC(t *testing.T) {
+func TestEnginesConcurrentGC(t *testing.T) { testConcurrentGC(t, false) }
+
+// TestKeepIdleStateConcurrentGC is TestEnginesConcurrentGC with keeping idle
+// state switched on and off between collections.
+func TestKeepIdleStateConcurrentGC(t *testing.T) {
+	defer SetKeepIdleState(SetKeepIdleState(false))
+	testConcurrentGC(t, true)
+}
+
+func testConcurrentGC(t *testing.T, toggleKeep bool) {
 	pats := []string{`[a-z]+@[a-z]+\.com`, `(?i)error|warn`, `\b\d{3}-\d{4}\b`, `x[^y]*y$`}
 	in := "Error: call 555-1234 or mail bob@example.com; warn x..y"
 	var res []string
@@ -74,6 +84,9 @@ func TestEnginesConcurrentGC(t *testing.T) {
 			case <-stop:
 				return
 			default:
+				if toggleKeep {
+					SetKeepIdleState(!SetKeepIdleState(false))
+				}
 				runtime.GC()
 			}
 		}
@@ -103,6 +116,88 @@ func TestEnginesConcurrentGC(t *testing.T) {
 		t.Errorf("%s: got/want %v", k, v)
 		return true
 	})
+}
+
+func TestKeepIdleStateDefault(t *testing.T) {
+	prev := SetKeepIdleState(true)
+	defer SetKeepIdleState(prev)
+	if prev {
+		t.Fatal("idle state kept by default")
+	}
+	if !SetKeepIdleState(true) {
+		t.Fatal("SetKeepIdleState did not return the previous setting")
+	}
+}
+
+func TestKeepIdleStateKeepsEngines(t *testing.T) {
+	defer SetKeepIdleState(SetKeepIdleState(true))
+	re := MustCompile(`[a-z]+#[0-9]+ kept`)
+	s := "see abc#42 kept here"
+	want := []int{4, 15}
+	if got := re.FindStringIndex(s); !equalInts(got, want) {
+		t.Fatalf("FindStringIndex = %v, want %v", got, want)
+	}
+	e := re.c.eng.Load()
+	if e == nil {
+		t.Fatal("engines not built")
+	}
+	// The watch stops once a collection finds the engines idle.
+	if !collectUntil(func() bool { return e.state.Load()&engWatched == 0 }) {
+		t.Fatal("watch still armed after idle collections")
+	}
+	for i := 0; i < 3; i++ {
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+	if re.c.eng.Load() != e {
+		t.Fatal("engines released while idle state is kept")
+	}
+	if got := re.FindStringIndex(s); !equalInts(got, want) {
+		t.Fatalf("after idle collections: FindStringIndex = %v, want %v", got, want)
+	}
+	if re.c.eng.Load() != e {
+		t.Fatal("engines rebuilt while idle state is kept")
+	}
+}
+
+// TestKeepIdleStateTurnedOff checks that engines kept while idle are
+// released again after keeping is turned off and the pattern searches.
+func TestKeepIdleStateTurnedOff(t *testing.T) {
+	defer SetKeepIdleState(SetKeepIdleState(true))
+	re := MustCompile(`[a-z]+#[0-9]+ off`)
+	s := "see abc#42 off here"
+	re.MatchString(s)
+	e := re.c.eng.Load()
+	if !collectUntil(func() bool { return e.state.Load()&engWatched == 0 }) {
+		t.Fatal("watch still armed after idle collections")
+	}
+	SetKeepIdleState(false)
+	if !re.MatchString(s) {
+		t.Fatal("MatchString = false, want true")
+	}
+	if !collectUntil(func() bool { return re.c.eng.Load() == nil }) {
+		t.Fatal("engines still held after keeping was turned off")
+	}
+}
+
+// TestKeepIdleStateReleasesPattern checks that kept engines do not keep an
+// unreachable pattern alive. The compile cache, which holds the patterns
+// it admits, is off.
+func TestKeepIdleStateReleasesPattern(t *testing.T) {
+	defer SetKeepIdleState(SetKeepIdleState(true))
+	defer SetCacheSize(SetCacheSize(0))
+	var gone atomic.Bool
+	func() {
+		re := MustCompile(`[a-z]+#[0-9]+ gone`)
+		re.MatchString("see abc#42 gone here")
+		if re.c.eng.Load() == nil {
+			t.Fatal("engines not built")
+		}
+		runtime.SetFinalizer(re, func(*Regexp) { gone.Store(true) })
+	}()
+	if !collectUntil(gone.Load) {
+		t.Fatal("pattern with kept engines never became unreachable")
+	}
 }
 
 func equalInts(a, b []int) bool {

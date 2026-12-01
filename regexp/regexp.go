@@ -52,7 +52,7 @@ type core struct {
 // when a search first needs it. Like the pooled machines of the standard
 // library, they do not outlive idle periods: a garbage collection that finds
 // them unused since the previous one releases them, and the next search
-// builds them again.
+// builds them again. SetKeepIdleState turns the release off.
 type engines struct {
 	prog    *prog
 	fwd     atomic.Pointer[lazyDFA]
@@ -62,15 +62,41 @@ type engines struct {
 	fixed   []int32                 // capInfo.fixed
 	caps    atomic.Pointer[capInfo]
 	pike    sync.Pool
-	capPool sync.Pool   // *capScratch
-	used    atomic.Bool // a search ran since the last collection
+	capPool sync.Pool     // *capScratch
+	state   atomic.Uint32 // engUsed | engWatched
 	oneOnce sync.Once
 	one     *onePassProg // capture search for anchored patterns, built by oneOnce
 }
 
-func (e *engines) touch() {
-	if !e.used.Load() {
-		e.used.Store(true)
+const (
+	engUsed    = 1 << iota // a search ran since the last collection
+	engWatched             // a gcWatch is armed for these engines
+)
+
+func (e *engines) touch(c *core) {
+	if e.state.Load() != engUsed|engWatched {
+		e.touchSlow(c)
+	}
+}
+
+// touchSlow marks the engines used and, unless SetKeepIdleState keeps idle
+// state, arms a watch for engines that kept their state without one.
+func (e *engines) touchSlow(c *core) {
+	for {
+		s := e.state.Load()
+		n := s | engUsed
+		if s&engWatched == 0 && !keepIdle.Load() {
+			n |= engWatched
+		}
+		if n == s {
+			return
+		}
+		if e.state.CompareAndSwap(s, n) {
+			if n&^s&engWatched != 0 {
+				watch(c, e)
+			}
+			return
+		}
 	}
 }
 
@@ -78,6 +104,11 @@ func (e *engines) touch() {
 // collection cycle. It is unreachable as soon as it is armed, so its
 // finalizer runs after the next collection; while the engines are in use it
 // re-arms itself.
+//
+// A watch keeps its pattern reachable, so when SetKeepIdleState keeps idle
+// state the watch stops instead of re-arming: the engines stay with the
+// pattern and go with it when it becomes unreachable. The next search arms
+// a new watch if keeping has been turned off since.
 type gcWatch struct {
 	c *core
 	e *engines
@@ -91,11 +122,44 @@ func (w *gcWatch) collected() {
 	if w.c.eng.Load() != w.e {
 		return
 	}
-	if w.e.used.Swap(false) {
-		watch(w.c, w.e)
+	for {
+		s := w.e.state.Load()
+		switch {
+		case s&engUsed != 0:
+			if !w.e.state.CompareAndSwap(s, engWatched) {
+				continue
+			}
+			watch(w.c, w.e)
+		case keepIdle.Load():
+			if !w.e.state.CompareAndSwap(s, 0) {
+				continue
+			}
+		default:
+			w.c.eng.CompareAndSwap(w.e, nil)
+		}
 		return
 	}
-	w.c.eng.CompareAndSwap(w.e, nil)
+}
+
+var keepIdle atomic.Bool
+
+// SetKeepIdleState sets whether the matching state of a pattern is kept
+// when a garbage collection finds it unused since the previous one, and
+// returns the previous setting. By default it is released, so the first
+// search after an idle period builds it again. Keeping it suits a
+// long-lived process that holds many patterns and searches them again after
+// idle periods: those searches then cost what back-to-back searches do. The
+// price is memory: the state of every pattern that has searched stays until
+// the pattern itself is unreachable, which for a pattern the compile cache
+// holds is when the cache drops it. A pattern's state is its compiled
+// program and up to four DFA caches, each bounded to about 1 MiB.
+//
+// The setting applies to all patterns, including those compiled before the
+// call. After keeping is turned off, the state of a pattern is released
+// once a whole collection cycle passes after its next search with no search
+// in between; a pattern that never searches again keeps its state.
+func SetKeepIdleState(keep bool) bool {
+	return keepIdle.Swap(keep)
 }
 
 // Compile parses a regular expression and returns, if successful, a Regexp
@@ -636,7 +700,7 @@ func (re *Regexp) FindAllIndex(b []byte, n int) [][]int {
 
 func (c *core) engines() *engines {
 	if e := c.eng.Load(); e != nil {
-		e.touch()
+		e.touch(c)
 		return e
 	}
 	return c.buildEngines()
@@ -658,7 +722,7 @@ func (c *core) buildEngines() *engines {
 		// submatch search does not parse the expression again.
 		e.fixed = capOffsets(re, c.numSubexp)
 	}
-	e.used.Store(true)
+	e.state.Store(engUsed | engWatched)
 	c.eng.Store(e)
 	watch(c, e)
 	return e
@@ -782,7 +846,7 @@ func matchDFAWithLiterals(c *core, s string) bool {
 			len(c.reqSuffix) > 8 && !strings.HasSuffix(s, c.reqSuffix) {
 			return false
 		}
-		e.touch()
+		e.touch(c)
 		if d := e.fwd.Load(); d != nil {
 			if ok, res := d.isMatch(s, c.anchorStart); res == resOK {
 				return ok
@@ -796,7 +860,7 @@ func matchDFAWithLiterals(c *core, s string) bool {
 // MatchString have already checked the input length bounds.
 func matchDFA(c *core, s string) bool {
 	if e := c.eng.Load(); e != nil {
-		e.touch()
+		e.touch(c)
 		if d := e.fwd.Load(); d != nil {
 			if ok, res := d.isMatch(s, c.anchorStart); res == resOK {
 				return ok
